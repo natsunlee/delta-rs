@@ -42,8 +42,8 @@ use deltalake::errors::DeltaTableError;
 use deltalake::kernel::scalars::ScalarExt;
 use deltalake::kernel::transaction::{CommitBuilder, CommitProperties, TableReference};
 use deltalake::kernel::{
-    Action, Add, EagerSnapshot, IsolationLevel, LogicalFileView, MetadataExt as _, Remove,
-    Transaction, Version,
+    Action, Add, AddCDCFile, EagerSnapshot, IsolationLevel, LogicalFileView, MetadataExt as _,
+    Remove, Transaction, Version,
 };
 use deltalake::logstore::LogStoreRef;
 use deltalake::logstore::{IORuntime, ObjectStoreRef};
@@ -1664,27 +1664,49 @@ impl RawDeltaTable {
         py.detach(|| {
             let mode = mode.parse().map_err(PythonError::from)?;
 
-            let existing_schema = self.with_table(|t| {
+            let (existing_schema, cdf_enabled) = self.with_table(|t| {
                 let snapshot = t.snapshot().map_err(PythonError::from)?;
-                Ok(snapshot.schema().clone())
+                Ok((
+                    snapshot.schema().clone(),
+                    snapshot.snapshot().table_properties().enable_change_data_feed(),
+                ))
             })?;
 
+            let mut cdc_paths = HashSet::new();
             let mut add_paths = HashSet::new();
             let mut remove_paths = HashSet::new();
             let mut commit_actions: Vec<Action> = actions
                 .iter()
-                .map(|action| match action {
+                .map(|action| Ok(match action {
                     PyFileAction::Add(add) => {
                         add_paths.insert(add.path.as_str());
                         Action::Add(add.into())
+                    }
+                    PyFileAction::Cdc(cdc) => {
+                        if !cdc_paths.insert(cdc.path.as_str()) {
+                            return Err(PyValueError::new_err("Duplicate CDC file path"));
+                        }
+                        Action::Cdc(AddCDCFile {
+                            path: cdc.path.clone(),
+                            size: cdc.size,
+                            partition_values: cdc.partition_values.clone(),
+                            data_change: false,
+                            tags: None,
+                        })
                     }
                     PyFileAction::Remove(remove) => {
                         remove_paths.insert(remove.path.as_str());
                         Action::Remove(remove.into())
                     }
-                })
-                .collect();
+                }))
+                .collect::<PyResult<_>>()?;
 
+            if !cdc_paths.is_empty() && !cdf_enabled {
+                return Err(PyValueError::new_err("CDC actions require change data feed to be enabled"));
+            }
+            if !cdc_paths.is_disjoint(&add_paths) || !cdc_paths.is_disjoint(&remove_paths) {
+                return Err(PyValueError::new_err("CDC files must be distinct from data files"));
+            }
             if let Some(path) = add_paths.intersection(&remove_paths).next() {
                 return Err(PyValueError::new_err(format!(
                     "Cannot add and remove the same file path in one transaction: {path}"
@@ -2744,9 +2766,35 @@ impl From<&PyAddAction> for Add {
     }
 }
 
+#[derive(Clone)]
+#[pyclass(
+    name = "AddCDCAction",
+    module = "deltalake._internal",
+    get_all,
+    from_py_object
+)]
+pub struct PyAddCDCAction {
+    path: String,
+    size: i64,
+    partition_values: HashMap<String, Option<String>>,
+}
+
+#[pymethods]
+impl PyAddCDCAction {
+    #[new]
+    fn new(path: String, size: i64, partition_values: HashMap<String, Option<String>>) -> Self {
+        Self {
+            path,
+            size,
+            partition_values,
+        }
+    }
+}
+
 #[derive(FromPyObject)]
 #[non_exhaustive]
 pub enum PyFileAction {
+    Cdc(PyAddCDCAction),
     Remove(PyRemoveAction),
     Add(PyAddAction),
 }
@@ -3369,6 +3417,7 @@ fn _internal(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyQueryBuilder>()?;
     m.add_class::<RawDeltaTableMetaData>()?;
     m.add_class::<PyTransaction>()?;
+    m.add_class::<PyAddCDCAction>()?;
     m.add_class::<PyRemoveAction>()?;
     // There are issues with submodules, so we will expose them flat for now
     // See also: https://github.com/PyO3/pyo3/issues/759

@@ -268,7 +268,7 @@ class RawDeltaTable:
     ) -> Any: ...
     def create_write_transaction(
         self,
-        actions: list[AddAction | RemoveAction],
+        actions: list[AddAction | RemoveAction | AddCDCAction],
         mode: str,
         partition_by: list[str],
         schema: Schema,
@@ -1102,6 +1102,17 @@ class Transaction:
     def __init__(
         self, app_id: str, version: int, last_updated: int | None = None
     ) -> None: ...
+
+class AddCDCAction:
+    def __init__(
+        self, path: str, size: int, partition_values: dict[str, str | None]
+    ) -> None: ...
+    @property
+    def path(self) -> str: ...
+    @property
+    def size(self) -> int: ...
+    @property
+    def partition_values(self) -> dict[str, str | None]: ...
 
 class RemoveAction:
     path: str

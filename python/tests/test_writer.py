@@ -34,7 +34,7 @@ from deltalake.exceptions import (
     SchemaMismatchError,
 )
 from deltalake.query import QueryBuilder
-from deltalake.transaction import AddAction, RemoveAction
+from deltalake.transaction import AddAction, AddCDCAction, RemoveAction
 from deltalake.writer._utils import try_get_table_and_table_uri
 
 if TYPE_CHECKING:
@@ -3520,6 +3520,59 @@ def _read_ids(dt: DeltaTable) -> list[int]:
         .read_all()
     )
     return table["id"].to_pylist()
+
+
+def test_create_write_transaction_explicit_cdc(tmp_path: pathlib.Path):
+    from arro3.io import write_parquet
+
+    dt = _append_ids(
+        tmp_path, [1, 2], configuration={"delta.enableChangeDataFeed": "true"}
+    )
+    add = _compacted_add_action(tmp_path, [1, 3])
+    add.data_change = True
+    removes = _remove_actions(dt, tmp_path, data_change=True)
+    path = tmp_path / "_change_data" / "changes.parquet"
+    path.parent.mkdir(exist_ok=True)
+    write_parquet(
+        Table.from_pydict(
+            {
+                "id": Array([2, 3], DataType.int64()),
+                "_change_type": Array(["delete", "insert"], DataType.string()),
+            }
+        ),
+        path,
+    )
+    cdc = AddCDCAction("_change_data/changes.parquet", path.stat().st_size, {})
+    dt.create_write_transaction([add, *removes, cdc], mode="append", schema=dt.schema())
+    dt.update_incremental()
+    assert dt.version() == 1
+    assert _read_ids(dt) == [1, 3]
+    feed = dt.load_cdf(1, 1).read_all()
+    assert sorted(zip(feed["id"].to_pylist(), feed["_change_type"].to_pylist())) == [
+        (2, "delete"),
+        (3, "insert"),
+    ]
+
+
+def test_create_write_transaction_rejects_invalid_cdc(tmp_path: pathlib.Path):
+    dt = _append_ids(tmp_path, [1])
+    cdc = AddCDCAction("_change_data/changes.parquet", 100, {})
+    with pytest.raises(ValueError, match="change data feed"):
+        dt.create_write_transaction([cdc], mode="append", schema=dt.schema())
+    assert DeltaTable(tmp_path).version() == 0
+
+    dt.alter.set_table_properties({"delta.enableChangeDataFeed": "true"})
+    dt.update_incremental()
+    add = _compacted_add_action(tmp_path, [1])
+    with pytest.raises(ValueError, match="distinct from data files"):
+        dt.create_write_transaction(
+            [add, AddCDCAction(add.path, add.size, {})],
+            mode="append",
+            schema=dt.schema(),
+        )
+    with pytest.raises(ValueError, match="Duplicate CDC"):
+        dt.create_write_transaction([cdc, cdc], mode="append", schema=dt.schema())
+    assert DeltaTable(tmp_path).version() == 1
 
 
 def test_create_write_transaction_add_and_remove_compaction(tmp_path: pathlib.Path):

@@ -49,6 +49,7 @@ if TYPE_CHECKING:
 
     from deltalake.transaction import (
         AddAction,
+        AddCDCAction,
         CommitProperties,
         PostCommitHookProperties,
         RemoveAction,
@@ -1881,7 +1882,7 @@ class DeltaTable:
 
     def create_write_transaction(
         self,
-        actions: list[AddAction | RemoveAction],
+        actions: list[AddAction | RemoveAction | AddCDCAction],
         mode: str,
         schema: DeltaSchema | ArrowSchemaExportable,
         partition_by: list[str] | str | None = None,
@@ -1901,7 +1902,11 @@ class DeltaTable:
         that have `data_change=True`.
 
         Args:
-            actions: `AddAction` and `RemoveAction` entries to commit together.
+            actions: `AddAction`, `RemoveAction` and `AddCDCAction` entries to commit together.
+                On a change data feed enabled table, use `AddCDCAction` to reference
+                staged change files. When provided, these files must describe all
+                changes in the commit. Readers do not infer additional changes
+                from added or removed data files.
             mode: save mode of the write, `"append"` or `"overwrite"`.
             schema: schema of the files being added.
             partition_by: partition columns of the table.
